@@ -229,6 +229,25 @@ export interface HeartbeatRecoveryDependencies extends Pick<HeartbeatRetryDepend
 
 export const DETACHED_PROCESS_ERROR_CODE = "process_detached";
 
+/** How long the reaper waits after first detecting an unprovable detached
+ * child before settling the run instead of deferring forever. The marker is
+ * recorded on the run (`detachedProcessWatch` in resultJson), so the grace is
+ * bounded per run no matter how many passes observe it. */
+export const DETACHED_SETTLE_GRACE_MS = 5 * 60_000;
+
+type DetachedProcessWatch = { detectedAt: number; pid: number | null; reason: string | null };
+
+function readDetachedProcessWatch(resultJson: unknown): DetachedProcessWatch | null {
+  const watch = parseObject(parseObject(resultJson).detachedProcessWatch);
+  const detectedAt = typeof watch.detectedAt === "number" ? watch.detectedAt : Number.NaN;
+  if (!Number.isFinite(detectedAt)) return null;
+  return {
+    detectedAt,
+    pid: typeof watch.pid === "number" && Number.isInteger(watch.pid) ? watch.pid : null,
+    reason: typeof watch.reason === "string" ? watch.reason : null,
+  };
+}
+
 const NATIVE_OWNERSHIP_UNVERIFIED_MESSAGE =
   "Native execution ownership could not be verified; automatic recovery is blocked";
 
@@ -842,9 +861,12 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       }
       // The shared prover decides. Only a proven-gone child is lost; an
       // unprovable one is never released, so it stays adopted and the
-      // active-execution reaper keeps holding it (Stop is its operator action).
+      // active-execution reaper keeps holding it (its settle grace and Stop
+      // are the operator's ways out).
       const processProof = await proveRunProcessGone({ processPid, processGroupId,
-        processStartedAt: run.processStartedAt, processHostHash: run.processHostHash }, "hot_restart_adoption_marker");
+        processStartedAt: run.processStartedAt, processHostHash: run.processHostHash,
+        processIsolatedPidNamespace: run.processIsolatedPidNamespace,
+        controllerProcess: run.controllerProcess }, "hot_restart_adoption_marker");
       if (!processProof || processProof.verdict === "gone") {
         classify(candidate, "lost", "process_not_alive", patch);
         continue;
@@ -2545,9 +2567,15 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
 
   async function recoverActiveExecutions(scope: RecoveryScope = {}, options: {
     staleThresholdMs?: number; resumedRunIds?: Set<string>;
+    detachedSettleGraceMs?: number;
   } = {}) {
     const now = new Date();
     const staleThresholdMs = options.staleThresholdMs ?? 5 * 60_000;
+    const envDetachedSettleGraceMs = Number(process.env.PAPERCLIP_DETACHED_SETTLE_GRACE_MS);
+    const detachedSettleGraceMs = options.detachedSettleGraceMs
+      ?? (Number.isFinite(envDetachedSettleGraceMs) && envDetachedSettleGraceMs > 0
+        ? envDetachedSettleGraceMs
+        : DETACHED_SETTLE_GRACE_MS);
     const resumedRunIds = options.resumedRunIds ?? new Set<string>();
     // Find all runs stuck in "running" state (queued runs are legitimately waiting; resumeQueuedRuns handles them)
     const activeRuns = await db
@@ -2811,15 +2839,78 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       // A legacy child is judged by the shared owner prover, with the stamp the
       // orphan sweep and the ownership report read. A proven-gone child needs
       // no age guard. An unprovable one (another PID space, a sandbox, or an
-      // ephemeral server's pre-#19871 row) is never released here; Stop is its
-      // operator action.
+      // ephemeral server's pre-#19871 row) is never released while its owner
+      // may still answer or its kernel pid is still alive; after the bounded
+      // settle grace an unanswerable one is failed like any lost process, and
+      // Stop remains the operator's earlier way out.
       // Any recorded child is proven, whatever the adapter: a run handed over
       // by the orphan sweep (for example the `process` adapter) must never be
       // released while its child may still work.
       const legacyProcessProof = !nativeRun && (checksPersistedChildLiveness || run.processPid != null || run.processGroupId != null)
         ? await proveRunProcessGone(run, "legacy_run_process") : null;
+      // An unprovable verdict only defers while the recorded owner can still
+      // answer for its child. Without a boot id, a process group the kernel
+      // still reports, or a live lease, nothing can ever answer: the grace
+      // runs from the first pass that sees this state, and the run settles
+      // within it instead of deferring forever.
+      const detachedWatch = legacyProcessProof?.verdict === "unprovable"
+        ? readDetachedProcessWatch(run.resultJson)
+        : null;
+      // The liveness check below reads the same kernel state the prover does;
+      // the recorded pid still alive here is direct evidence the child works.
+      const detachedPidAlive = !nativeRun && run.processPid != null && isProcessAlive(run.processPid);
+      const detachedPidGone = !nativeRun && run.processPid != null && !detachedPidAlive;
+      // An unprovable verdict only defers while the recorded owner can still
+      // answer for its child, or its kernel pid is still alive. Without a boot
+      // id, a process group the kernel still reports, a live lease, or a pid
+      // the kernel still reports, nothing can ever answer: the grace runs from
+      // the first pass that sees this state, and the run settles within it
+      // instead of deferring forever.
+      // The grace runs from the first pass that finds the child unprovable,
+      // even when its owner may still answer: the marker bounds every wait.
+      // Once the grace expires the run settles unless the recorded pid is
+      // still alive, which keeps the bounded wait honest about live children.
+      const unprovableChild = legacyProcessProof?.verdict === "unprovable";
+      if (unprovableChild && (!detachedWatch || detachedPidAlive)) {
+        const detachedMessage = `Lost in-memory process handle, and cannot prove child pid ${run.processPid ?? run.processGroupId} stopped (${legacyProcessProof!.reason}); stop the run to release it`;
+        const watchWrite = await setRunStatusFromLive(run.id, "running", ["running"], {
+          error: detachedMessage,
+          errorCode: DETACHED_PROCESS_ERROR_CODE,
+          resultJson: {
+            ...parseObject(run.resultJson),
+            detachedProcessWatch: {
+              detectedAt: detachedPidAlive ? detachedWatch?.detectedAt ?? now.getTime() : now.getTime(),
+              pid: run.processPid ?? null,
+              reason: legacyProcessProof!.reason,
+            },
+          },
+        });
+        const watchedRun = watchWrite.updated ? watchWrite.run : null;
+        if (watchedRun) {
+          await appendRunEvent(watchedRun, {
+            eventType: "lifecycle",
+            stream: "system",
+            level: "warn",
+            message: detachedMessage,
+            payload: {
+              processPid: run.processPid ?? null,
+              processGroupId: run.processGroupId ?? null,
+              ownedProcessHandle: false,
+            },
+          });
+        }
+        scope.onDeferredDeadline?.(Math.min(now.getTime() + detachedSettleGraceMs, Date.now() + 30_000));
+        continue;
+      }
+      let detachedGraceExpired = false;
+      if (unprovableChild && detachedWatch
+        && now.getTime() - detachedWatch.detectedAt >= detachedSettleGraceMs) {
+        // The grace expired and the recorded pid is no longer alive: settle
+        // the run through the durable failure path below instead of deferring.
+        detachedGraceExpired = true;
+      }
       // Apply staleness threshold to avoid false positives
-      if (staleThresholdMs > 0 && !priorBootSetupExpired && !legacyControllerGone && legacyProcessProof?.verdict !== "gone") {
+      if (staleThresholdMs > 0 && !priorBootSetupExpired && !legacyControllerGone && !detachedGraceExpired && legacyProcessProof?.verdict !== "gone") {
         const refTime = run.updatedAt ? new Date(run.updatedAt).getTime() : 0;
         if (now.getTime() - refTime < staleThresholdMs) {
           scope.onDeferredDeadline?.(refTime + staleThresholdMs);
@@ -2829,7 +2920,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
 
       const processPidAlive = nativeRun
         ? checksPersistedChildLiveness && !!run.processPid && isProcessAlive(run.processPid)
-        : !!legacyProcessProof && legacyProcessProof.verdict !== "gone";
+        : !detachedGraceExpired && !!legacyProcessProof && legacyProcessProof.verdict !== "gone";
       const processGroupAlive =
         nativeRun &&
         checksPersistedChildLiveness &&
@@ -3083,9 +3174,10 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
 
   let settledProcessesDiscovered = false;
 
-  async function reapOrphanedRuns(opts?: { staleThresholdMs?: number; skipNativeStatusWakeIntents?: boolean; skipScheduledRetryCancellation?: boolean; skipCapturedInstructionCommit?: boolean; skipInstructionDirectoryCleanup?: boolean; skipStoppedInstructionCollection?: boolean; skipCancelledWorkspacePreservation?: boolean; skipObsoletePolicyReviews?: boolean; skipAutomaticCompletionReviews?: boolean; skipUnsafeWorkspaceExports?: boolean; skipNativePendingEffects?: boolean; skipNativeResponsePresentation?: boolean; skipNativeReviewResponse?: boolean; skipNativeStatusReassessment?: boolean; skipRetainedNativeSessionCleanup?: boolean; skipNativeWorkspaceFinalization?: boolean; skipNativeResultCommit?: boolean; skipNativeRunProjection?: boolean; skipNativeRecoveryNotices?: boolean; skipExternalConversationSettlement?: boolean; skipExternalAgentSettlement?: boolean; skipNativeEnvironmentSettlement?: boolean }) {
+  async function reapOrphanedRuns(opts?: { staleThresholdMs?: number; detachedSettleGraceMs?: number; skipNativeStatusWakeIntents?: boolean; skipScheduledRetryCancellation?: boolean; skipCapturedInstructionCommit?: boolean; skipInstructionDirectoryCleanup?: boolean; skipStoppedInstructionCollection?: boolean; skipCancelledWorkspacePreservation?: boolean; skipObsoletePolicyReviews?: boolean; skipAutomaticCompletionReviews?: boolean; skipUnsafeWorkspaceExports?: boolean; skipNativePendingEffects?: boolean; skipNativeResponsePresentation?: boolean; skipNativeReviewResponse?: boolean; skipNativeStatusReassessment?: boolean; skipRetainedNativeSessionCleanup?: boolean; skipNativeWorkspaceFinalization?: boolean; skipNativeResultCommit?: boolean; skipNativeRunProjection?: boolean; skipNativeRecoveryNotices?: boolean; skipExternalConversationSettlement?: boolean; skipExternalAgentSettlement?: boolean; skipNativeEnvironmentSettlement?: boolean }) {
     if (!opts?.skipCancelledWorkspacePreservation) await preserveCancelledNativeWorkspaces(db);
     const staleThresholdMs = opts?.staleThresholdMs ?? 0;
+    const detachedSettleGraceMs = opts?.detachedSettleGraceMs;
     const now = new Date();
     if (!opts?.skipScheduledRetryCancellation) await scheduledRetryCancellation.sweep();
     // Recovery never launches a provider or infers stopped ownership from
@@ -3169,7 +3261,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     });
 
     await recoverQuestionCancellationRequests();
-    const reaped = await recoverActiveExecutions({}, { staleThresholdMs, resumedRunIds });
+    const reaped = await recoverActiveExecutions({}, { staleThresholdMs, resumedRunIds, detachedSettleGraceMs });
 
     // Recover an active lease whose run already ended before the same-tick
     // pending_cleanup sweep, so this tick can stop the recovered sandbox.

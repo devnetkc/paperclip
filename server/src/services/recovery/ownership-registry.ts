@@ -338,6 +338,7 @@ const runColumns = {
   controllerBootId: heartbeatRuns.controllerBootId, controllerLeaseExpiresAt: heartbeatRuns.controllerLeaseExpiresAt,
   processPid: heartbeatRuns.processPid, processGroupId: heartbeatRuns.processGroupId,
   processStartedAt: heartbeatRuns.processStartedAt, processHostHash: heartbeatRuns.processHostHash,
+  processIsolatedPidNamespace: heartbeatRuns.processIsolatedPidNamespace,
   updatedAt: heartbeatRuns.updatedAt,
   runnerProfileJson: heartbeatRuns.runnerProfileJson,
   controllerProcess: heartbeatRuns.controllerProcess,

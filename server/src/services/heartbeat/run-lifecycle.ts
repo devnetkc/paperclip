@@ -211,7 +211,7 @@ import {
 import { clearRunStartupStage, getRunStartupStage } from "../run-startup-stage.js";
 import type { RunStartupStage } from "@paperclipai/shared";
 import { readProcessStartedAt } from "../hot-restart.js";
-import { currentProcessSpaceHash } from "../controller-process-identity.js";
+import { currentIsolatedPidNamespace, currentProcessSpaceHash } from "../controller-process-identity.js";
 
 import type { createHeartbeatRunState } from "./run-state.js";
 import type { createHeartbeatRunPreparation } from "./run-preparation.js";
@@ -668,6 +668,12 @@ export async function persistHeartbeatRunProcessMetadata(
         processGroupId: meta.processGroupId,
         // A sandbox PID never names a process in this PID space.
         processHostHash: meta.targetKind === "remote" ? "remote" : currentProcessSpaceHash(),
+        // A local PID records whether this server ran in an isolated container
+        // PID namespace, so a cross-space gone proof may be answered through the
+        // controller instance lease. A sandbox PID names no local namespace.
+        processIsolatedPidNamespace: meta.targetKind === "remote"
+          ? null
+          : currentIsolatedPidNamespace(),
         processStartedAt,
       },
     });

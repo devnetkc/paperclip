@@ -1,5 +1,5 @@
 import { persistHeartbeatRunProcessMetadata } from "../services/heartbeat/run-lifecycle.js";
-import { currentProcessSpaceHash } from "../services/controller-process-identity.js";
+import { currentIsolatedPidNamespace, currentProcessSpaceHash } from "../services/controller-process-identity.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
@@ -483,9 +483,14 @@ describeEmbeddedPostgres("recovery sweepStaleIssueLocks", () => {
     const { runningRunId } = await seed();
     await persistHeartbeatRunProcessMetadata(db, runningRunId, { pid: process.pid, processGroupId: null,
       startedAt: new Date().toISOString(), targetKind });
-    const [run] = await db.select({ processHostHash: heartbeatRuns.processHostHash }).from(heartbeatRuns)
-      .where(eq(heartbeatRuns.id, runningRunId));
+    const [run] = await db.select({
+      processHostHash: heartbeatRuns.processHostHash,
+      processIsolatedPidNamespace: heartbeatRuns.processIsolatedPidNamespace,
+    }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runningRunId));
     expect(run?.processHostHash).toBe(local ? currentProcessSpaceHash() : "remote");
+    // A local stamp also records whether this server ran in an isolated PID
+    // namespace; a sandbox PID names no local namespace and records none.
+    expect(run?.processIsolatedPidNamespace).toBe(local ? currentIsolatedPidNamespace() : null);
   });
 
   it.each([

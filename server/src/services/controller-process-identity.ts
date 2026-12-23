@@ -14,6 +14,10 @@ import { currentWorkspaceWorker, type WorkspaceWorker } from "./native-runtime/n
 export type ControllerDeployment = { worker: WorkspaceWorker; exclusiveVolume: boolean; volumeId: string | null };
 export type ControllerProcess = {
   bootId: string; pid: number; hostHash: string; processStartedAt: string | null; deployment?: ControllerDeployment;
+  /** This server ran in an isolated container/PID namespace whose teardown
+   * destroys every child process group inside it. Absent/false on older
+   * stamps (fail-closed). */
+  isolatedPidNamespace?: boolean;
 };
 
 export function currentControllerDeployment(env: NodeJS.ProcessEnv = process.env): ControllerDeployment | null {
@@ -149,7 +153,8 @@ export async function currentControllerProcess(): Promise<ControllerProcess> {
   const iso = startedAt === null ? null : new Date(startedAt).toISOString();
   resolvedProcessStartedAt = iso;
   notifyStamp();
-  return { bootId, pid: process.pid, hostHash, processStartedAt: iso, ...deploymentField() };
+  return { bootId, pid: process.pid, hostHash, processStartedAt: iso,
+    isolatedPidNamespace: isolatedPidNamespace || undefined, ...deploymentField() };
 }
 
 /**
@@ -160,7 +165,8 @@ export async function currentControllerProcess(): Promise<ControllerProcess> {
  */
 export function currentControllerProcessStamp(): ControllerProcess {
   notifyStamp();
-  return { bootId, pid: process.pid, hostHash, processStartedAt: resolvedProcessStartedAt, ...deploymentField() };
+  return { bootId, pid: process.pid, hostHash, processStartedAt: resolvedProcessStartedAt,
+    isolatedPidNamespace: isolatedPidNamespace || undefined, ...deploymentField() };
 }
 
 export function readControllerProcess(value: unknown): ControllerProcess | null {
@@ -171,7 +177,37 @@ export function readControllerProcess(value: unknown): ControllerProcess | null 
   const deployment = readDeployment(record.deployment);
   return { bootId: record.bootId, pid: record.pid, hostHash: record.hostHash,
     processStartedAt: typeof record.processStartedAt === "string" ? record.processStartedAt : null,
+    ...(record.isolatedPidNamespace === true ? { isolatedPidNamespace: true } : {}),
     ...(deployment ? { deployment } : {}) };
+}
+
+/**
+ * Whether this server runs inside an isolated container/PID namespace whose
+ * teardown destroys every process inside it. Resolved once per process, same
+ * pattern as `processSpaceHash`. The environment names it when the platform
+ * injects the flag; on Linux the PID namespace inode is compared against the
+ * namespace of the process that started this one, which tells a namespaced
+ * container (namespace differs from its parent) from a bare-metal process.
+ */
+function isolatedPidNamespaceFlag(): boolean {
+  const configured = process.env.PAPERCLIP_ISOLATED_PID_NAMESPACE?.trim().toLowerCase();
+  if (configured === "true" || configured === "1") return true;
+  if (configured === "false" || configured === "0") return false;
+  if (process.platform !== "linux") return false;
+  try {
+    const own = readlinkSync("/proc/self/ns/pid");
+    const parent = readlinkSync(`/proc/${process.ppid}/ns/pid`);
+    return own !== parent;
+  } catch {
+    return false;
+  }
+}
+
+const isolatedPidNamespace = isolatedPidNamespaceFlag();
+
+/** Whether records this process writes ran in an isolated PID namespace. */
+export function currentIsolatedPidNamespace(): boolean {
+  return isolatedPidNamespace;
 }
 
 /**

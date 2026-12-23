@@ -68,6 +68,8 @@ type RunRow = {
   process_group_id: number | null;
   process_started_at: string | Date | null;
   process_host_hash: string | null;
+  process_isolated_pid_namespace: boolean | null;
+  controller_process: Record<string, unknown> | null;
   controller_live: boolean;
   owner_present: boolean;
   reference: unknown;
@@ -245,6 +247,11 @@ async function runProcessMayBeLive(
     processPid: run.process_pid, processGroupId: run.process_group_id,
     processStartedAt: run.process_started_at ? new Date(run.process_started_at) : null,
     processHostHash: run.process_host_hash,
+    // Retention candidates are finished runs: the namespace flag and the
+    // controller process ride along from the row so the shared prover judges
+    // them exactly like the reaper does (absent on older rows, fail-closed).
+    processIsolatedPidNamespace: run.process_isolated_pid_namespace,
+    controllerProcess: run.controller_process,
   }, "native_workspace_sync_retention", sharedProbe(input.processProbe));
   return proof?.verdict !== "gone";
 }
@@ -259,6 +266,7 @@ function sharedProbe(probe: ProcessProbe): OwnerProcessProbe | undefined {
 async function readRun(tx: Tx, runId: string): Promise<RunRow | undefined> {
   const [run] = (await tx.execute(sql`
     select company_id, status, finished_at, process_pid, process_group_id, process_started_at, process_host_hash,
+      process_isolated_pid_namespace, controller_process,
       (controller_lease_expires_at is not null and controller_lease_expires_at >= now()) as controller_live,
       (runner_profile_json->>'nativeWorkspaceFinalizationOwner' is not null) as owner_present,
       runner_profile_json->'nativeWorkspaceSync' as reference

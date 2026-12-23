@@ -1,5 +1,6 @@
 import type { heartbeatRuns, nativeRunFinalizations } from "@paperclipai/db";
 import type { LocalOwnerStamp } from "../owner-proof.js";
+import { readControllerProcess } from "../controller-process-identity.js";
 
 /**
  * Owner stamps for the native records that `proveOwnerGone` judges (plan
@@ -28,6 +29,8 @@ export function nativeControllerOwnerStamp(row: ControllerRow, scope: string): L
 
 type RunProcessRow = Pick<typeof heartbeatRuns.$inferSelect, "processPid" | "processGroupId" | "processStartedAt"> & {
   processHostHash?: string | null;
+  processIsolatedPidNamespace?: boolean | null;
+  controllerProcess?: unknown;
 };
 
 /** heartbeat_runs records the adapter child's PID, group, start time and,
@@ -37,11 +40,18 @@ type RunProcessRow = Pick<typeof heartbeatRuns.$inferSelect, "processPid" | "pro
  * is unprovable. */
 export function runProcessOwnerStamp(row: RunProcessRow, scope: string,
   options: { legacyFallback?: boolean } = {}): LocalOwnerStamp {
+  // A controller process recorded with the row is the server boot the
+  // cross-space proof answers through its instance lease (controllerInstance
+  // probe), so the child stamp carries its boot id when one is recorded.
+  const controller = readControllerProcess(row.controllerProcess);
+  const isolatedPidNamespace = row.processIsolatedPidNamespace === true
+    || (row.processIsolatedPidNamespace == null && controller?.isolatedPidNamespace === true);
   return {
     kind: "local", scope, generation: null, host: null, processSpace: row.processHostHash ?? null,
     ...(options.legacyFallback ? { processSpaceUnrecorded: row.processHostHash == null } : {}),
-    bootId: null, pid: row.processPid, processStartedAt: row.processStartedAt?.toISOString() ?? null,
+    bootId: controller?.bootId ?? null, pid: row.processPid, processStartedAt: row.processStartedAt?.toISOString() ?? null,
     processGroupId: row.processGroupId,
+    ...(isolatedPidNamespace ? { isolatedPidNamespace: true } : {}),
   };
 }
 

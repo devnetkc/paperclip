@@ -13507,6 +13507,126 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     ).toBeUndefined();
   });
 
+  it("stamps and settles a run whose recorded pid lives in a foreign PID space", async () => {
+    const foreignBootId = randomUUID();
+    const foreignServer = { bootId: foreignBootId, pid: 3, hostHash: "foreign-pid-space",
+      processStartedAt: new Date(Date.now() - 60 * 60_000).toISOString() };
+    await db.insert(controllerInstances).values({ bootId: foreignBootId, processSpace: foreignServer.hostHash,
+      pid: foreignServer.pid, leaseExpiresAt: new Date(Date.now() - 60_000) });
+    registerControllerInstanceDb(db);
+
+    try {
+      const { agentId, runId, issueId } = await seedRunFixture({ agentStatus: "idle", processPid: 2_000_000_000 });
+      await db.update(heartbeatRuns).set({
+        processHostHash: foreignServer.hostHash,
+        processIsolatedPidNamespace: true,
+        controllerBootId: foreignBootId,
+        controllerProcess: foreignServer,
+        controllerLeaseExpiresAt: new Date(Date.now() - 60_000),
+        executionStage: "dispatching",
+        resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+      }).where(eq(heartbeatRuns.id, runId));
+
+      // The foreign owner has stopped: the controller instance lease proves its
+      // boot gone, so the recorded child never survives and the run settles.
+      await db.update(controllerInstances).set({ stoppedAt: new Date() })
+        .where(eq(controllerInstances.bootId, foreignBootId));
+
+      const result = await heartbeatService(db).reapOrphanedRuns();
+      expect(result.reaped).toBe(1);
+      expect(result.runIds).toEqual([runId]);
+
+      const [lost] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      expect(lost).toMatchObject({ status: "failed", errorCode: "process_lost" });
+    } finally {
+      resetControllerInstanceLeaseForTests();
+      await db.delete(controllerInstances);
+    }
+  });
+
+  it("releases an unanswerable detached run within the bounded settle grace, not forever", async () => {
+    const { agentId, runId, issueId } = await seedRunFixture({
+      agentStatus: "idle",
+      processPid: 2_000_000_000,
+    });
+    await db.update(heartbeatRuns).set({
+      processHostHash: "foreign-pid-space",
+      controllerBootId: randomUUID(),
+      controllerLeaseExpiresAt: new Date(Date.now() - 60_000),
+    })
+      .where(eq(heartbeatRuns.id, runId));
+    const heartbeat = heartbeatService(db);
+
+    // Pass 1: an unprovable pid with no boot id, process group or lease can
+    // never answer. The run keeps running, but the watch marker bounds the
+    // wait instead of deferring forever.
+    await heartbeat.reapOrphanedRuns({ detachedSettleGraceMs: 60_000 });
+
+    const [watched] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect(watched).toMatchObject({ status: "running", errorCode: "process_detached" });
+    expect(watched!.error).toContain(String(2_000_000_000));
+    const watch = (watched!.resultJson as Record<string, unknown> | null)?.detachedProcessWatch as
+      { detectedAt?: number; pid?: number | null; reason?: string } | undefined;
+    expect(watch).toMatchObject({ pid: 2_000_000_000 });
+    expect(watch?.detectedAt).toBeTypeOf("number");
+
+    // A later pass inside the grace still defers.
+    await heartbeat.reapOrphanedRuns({ detachedSettleGraceMs: 60_000 });
+    const [stillWatched] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect(stillWatched).toMatchObject({ status: "running", errorCode: "process_detached" });
+
+    // Once the grace expires the run settles like any lost process instead of
+    // deferring forever.
+    await heartbeat.reapOrphanedRuns({ detachedSettleGraceMs: 1 });
+    const [lost] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect(lost).toMatchObject({ status: "failed", errorCode: "process_lost" });
+  });
+
+  it.each([
+    ["different_process_space", "foreign-pid-space", true],
+    ["process_space_unrecorded", null, false],
+  ] as const)("records a detached watch marker while the recorded child pid is alive (%s)", async (reason, hostHash, exactReason) => {
+    const child = spawnAliveProcess();
+    childProcesses.add(child);
+    expect(child.pid).toBeTypeOf("number");
+
+    const { runId } = await seedRunFixture({
+      agentStatus: "idle",
+      processPid: child.pid,
+      processLossRetryCount: 1,
+      runError: "runError",
+      runErrorCode: "process_detached",
+    });
+    await db.update(heartbeatRuns).set({
+      ...(hostHash ? { processHostHash: hostHash } : {}),
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+    }).where(eq(heartbeatRuns.id, runId));
+    await vi.waitFor(() => expect(isPidAlive(child.pid)).toBe(true));
+
+    // A live child defers within the grace, but the watch marker bounds it:
+    // when the child exits the next pass proves it gone and settles.
+    const heartbeat = heartbeatService(db);
+    await heartbeat.reapOrphanedRuns({ detachedSettleGraceMs: 60_000 });
+
+    const [watched] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect(watched).toMatchObject({ status: "running", errorCode: "process_detached" });
+    const watch = (watched!.resultJson as Record<string, unknown> | null)?.detachedProcessWatch as
+      { detectedAt?: number; pid?: number | null; reason?: string } | undefined;
+    // A row that recorded no PID space keeps the single-host local proof: a
+    // live child there is unprovable for a platform-specific reason, so only
+    // the recorded space case pins the reason exactly.
+    expect(watch).toMatchObject(exactReason ? { pid: child.pid, reason } : { pid: child.pid });
+    if (!exactReason) expect(watch?.reason).toBeTypeOf("string");
+    expect(watch?.detectedAt).toBeTypeOf("number");
+
+    child.kill("SIGKILL");
+    await waitForPidExit(child.pid!);
+
+    await heartbeat.reapOrphanedRuns({ detachedSettleGraceMs: 1 });
+    const [lost] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect(lost).toMatchObject({ status: "failed", errorCode: "process_lost" });
+  });
+
   it.each(["active", "waiting"] as const)(
     "leaves a successful external-chat turn idle while its conversation is %s",
     async (state) => {

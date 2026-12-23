@@ -111,6 +111,11 @@ export const heartbeatRuns = pgTable(
     // PID space of processPid (controller-process-identity hostHash), or
     // "remote" for a sandbox PID. Null on rows saved before it existed.
     processHostHash: text("process_host_hash"),
+    // True when processPid ran in an isolated container/PID namespace whose
+    // teardown destroys every child group inside it, so a cross-space gone
+    // proof may be answered by the controller instance lease. Null on rows
+    // saved before it existed (fail-closed: they never rely on that path).
+    processIsolatedPidNamespace: boolean("process_isolated_pid_namespace"),
     legacyProcessSettlement: jsonb("legacy_process_settlement").$type<Record<string, unknown>>(),
     lastOutputAt: timestamp("last_output_at", { withTimezone: true }),
     lastOutputSeq: integer("last_output_seq").notNull().default(0),
