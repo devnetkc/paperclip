@@ -77,7 +77,13 @@ vi.mock("@paperclipai/adapter-utils/execution-target", async (importOriginal) =>
     (mocks.runProcessMock as (...args: unknown[]) => unknown)(...args),
 }));
 
+vi.mock("./rate-limit.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./rate-limit.js")>();
+  return { ...actual, sleepMs: vi.fn(async () => {}) };
+});
+
 import { execute } from "./execute.js";
+import { sleepMs } from "./rate-limit.js";
 import { resolveManagedGrokHomeDir } from "./grok-home.js";
 
 const tempRoots: string[] = [];
@@ -1225,6 +1231,68 @@ describe("grok_local execute", () => {
       expect(prompts[1]).toContain(fixture.paperclipTaskMarkdownAssignment);
       expect(prompts[1]).toContain("comment-first");
       expect(prompts[1]).toContain("comment-scope");
+    });
+  });
+
+  describe("rate-limit retries", () => {
+    const teamError = "resource-exhausted: Too many requests for team 1b4c73b4-9542-4142-9e76-4a2faa441e2f and model grok-4.7\nretry-after: 2";
+
+    function failedRateLimit() {
+      return {
+        exitCode: 1,
+        signal: null,
+        timedOut: false,
+        stdout: JSON.stringify({ type: "error", error: teamError }),
+        stderr: teamError,
+      };
+    }
+
+    it("retries a resource-exhausted run, fires the alert, and returns the successful attempt", async () => {
+      const logs: string[] = [];
+      runProcessMock
+        .mockResolvedValueOnce(failedRateLimit())
+        .mockResolvedValueOnce(makeSuccessfulRunResult());
+      const ctx = await makeCtx("rate-limit-recovers", await makeTempRoot());
+      ctx.onLog = async (_stream, chunk) => { logs.push(chunk); };
+      const result = await execute(ctx);
+
+      expect(runProcessMock).toHaveBeenCalledTimes(2);
+      expect(sleepMs).toHaveBeenCalled();
+      expect(logs.some((line) => line.includes("event=resource-exhausted") && line.includes("kind=team"))).toBe(true);
+      expect(result.exitCode).toBe(0);
+      expect(result.errorCode ?? null).toBeNull();
+      expect(result.resultJson?.rateLimit).toMatchObject({ exhausted: false, kind: "team", attempts: 2 });
+    });
+
+    it("emits a provider_quota failure report when every retry stays rate limited", async () => {
+      const logs: string[] = [];
+      runProcessMock.mockResolvedValue(failedRateLimit());
+      const ctx = await makeCtx("rate-limit-exhausted", await makeTempRoot());
+      ctx.onLog = async (_stream, chunk) => { logs.push(chunk); };
+      const result = await execute(ctx);
+
+      expect(runProcessMock).toHaveBeenCalledTimes(6);
+      expect(result.errorCode).toBe("rate_limit_exhausted");
+      expect(result.errorFamily).toBe("provider_quota");
+      expect(result.errorMessage).toContain("Grok rate limit exhausted after 6 attempts");
+      expect(result.retryNotBefore).toEqual(expect.any(String));
+      expect(logs.some((line) => line.includes("event=resource-exhausted"))).toBe(true);
+      expect(logs.some((line) => line.includes("Grok rate limit exhausted"))).toBe(true);
+    });
+
+    it("warns when a completed run is already near the tier limit", async () => {
+      const logs: string[] = [];
+      runProcessMock.mockResolvedValue({
+        ...makeSuccessfulRunResult(),
+        stderr: "usage is 91% of your rate limit",
+      });
+      const ctx = await makeCtx("rate-limit-warning", await makeTempRoot());
+      ctx.onLog = async (_stream, chunk) => { logs.push(chunk); };
+      const result = await execute(ctx);
+
+      expect(runProcessMock).toHaveBeenCalledTimes(1);
+      expect(logs.some((line) => line.includes("event=usage-approaching-tier") && line.includes("usedPercent=91"))).toBe(true);
+      expect(result.resultJson?.rateLimit).toMatchObject({ exhausted: false });
     });
   });
 });

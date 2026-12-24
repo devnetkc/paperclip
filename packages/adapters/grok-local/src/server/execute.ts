@@ -56,6 +56,12 @@ import { DEFAULT_GROK_LOCAL_MODEL } from "../index.js";
 import { copyBackGrokAuth } from "./grok-auth-copyback.js";
 import { grokHomeHasSession, grokHomeHasUsableAuth, resolveManagedGrokHomeDir, stageGrokHomeForSync } from "./grok-home.js";
 import { isGrokUnknownSessionError, parseGrokJsonl } from "./parse.js";
+import {
+  formatGrokRateLimitFailure,
+  retryGrokRateLimitedAttempt,
+  sleepMs,
+  type GrokRateLimitReport,
+} from "./rate-limit.js";
 
 const __moduleDir = path.dirname(fileURLToPath(import.meta.url));
 
@@ -672,6 +678,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
       },
       clearSessionOnMissingSession = false,
       isRetry = false,
+      rateLimit: GrokRateLimitReport | null = null,
     ): AdapterExecutionResult => {
       const failed = attempt.proc.timedOut || (attempt.proc.exitCode ?? 0) !== 0;
       const parsedError = typeof attempt.parsed.errorMessage === "string" ? attempt.parsed.errorMessage.trim() : "";
@@ -703,7 +710,20 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         exitCode: attempt.proc.exitCode,
         signal: attempt.proc.signal,
         timedOut: attempt.proc.timedOut,
-        errorMessage: attempt.proc.timedOut ? `Timed out after ${timeoutSec}s` : failed ? fallbackErrorMessage : null,
+        errorMessage: attempt.proc.timedOut
+          ? `Timed out after ${timeoutSec}s`
+          : rateLimit?.exhausted
+            ? formatGrokRateLimitFailure(rateLimit)
+            : failed
+              ? fallbackErrorMessage
+              : null,
+        ...(rateLimit?.exhausted
+          ? {
+              errorCode: "rate_limit_exhausted",
+              errorFamily: "provider_quota" as const,
+              retryNotBefore: rateLimit.retryNotBefore,
+            }
+          : {}),
         usage: {
           inputTokens: attempt.parsed.inputTokens,
           outputTokens: attempt.parsed.outputTokens,
@@ -728,29 +748,48 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
           finalResponseRecorded: attempt.parsed.stopReason === "EndTurn" && Boolean(attempt.parsed.summary?.trim()),
           requestId: attempt.parsed.requestId,
           ...(failed ? { stderr: attempt.proc.stderr } : {}),
+          ...(rateLimit ? { rateLimit } : {}),
         },
         summary: attempt.parsed.summary,
         clearSession: Boolean(clearSessionOnMissingSession && !resolvedSessionId),
       };
     };
 
-    const initial = await runAttempt(sessionId);
+    let current = await runAttempt(sessionId);
     ctx.signal?.throwIfAborted();
+    let clearSessionOnMissingSession = false;
+    let replacedUnknownSession = false;
+    let resumeSessionId = sessionId;
     if (
       sessionId &&
-      !initial.proc.timedOut &&
-      (initial.proc.exitCode ?? 0) !== 0 &&
-      isGrokUnknownSessionError(initial.proc.stdout, initial.proc.stderr)
+      !current.proc.timedOut &&
+      (current.proc.exitCode ?? 0) !== 0 &&
+      isGrokUnknownSessionError(current.proc.stdout, current.proc.stderr)
     ) {
       await onLog(
         "stdout",
         `[paperclip] Grok resume session "${sessionId}" is unavailable; retrying with a fresh session.\n`,
       );
-      const retry = await runAttempt(null);
-      return toResult(retry, true, true);
+      current = await runAttempt(null);
+      clearSessionOnMissingSession = true;
+      replacedUnknownSession = true;
+      resumeSessionId = null;
     }
 
-    return toResult(initial, missingManagedSession);
+    const retried = await retryGrokRateLimitedAttempt({
+      attempt: current,
+      run: () => runAttempt(resumeSessionId),
+      log: (line) => onLog("stderr", `${line}\n`),
+      signal: ctx.signal,
+      sleep: sleepMs,
+    });
+
+    return toResult(
+      retried.attempt,
+      clearSessionOnMissingSession || missingManagedSession,
+      replacedUnknownSession,
+      retried.report,
+    );
   };
 
   try {
