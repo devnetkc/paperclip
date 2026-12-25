@@ -178,6 +178,9 @@ export type AssignedWorkFacts = {
    * task's saved files must be recovered before any run can start. */
   savedWorkRecovery?: SavedWorkRecoveryFact | null;
   workspaceWriterRefused?: boolean;
+  /** A reconciliation hold that blocks replay is unresolved for this task, so no
+   * continuation can be offered or started until a person settles it. */
+  reconciliationHold?: boolean;
   agent: { status: string; invokable: boolean; updatedAt?: Date; configDigest?: string } | null;
   companyPaused: boolean;
   pauseHold: boolean;
@@ -276,7 +279,10 @@ export function evaluateAssignedWork(facts: AssignedWorkFacts, now: Date = new D
     const recovery = facts.blockedBy === "system" || facts.activeRecoveryAction !== null;
     return { kind: "violation", reason: recovery ? "recovery_block" : "unknown_block", stale };
   }
-  if (facts.interruption?.responsibility === "system" && facts.interruption.state === "failed" && facts.interruption.canRetry) {
+  // A hold that blocks replay is not an offer the sweep may act on, so it is not
+  // counted as an offered retry that the sweep must fight.
+  if (facts.interruption?.responsibility === "system" && facts.interruption.state === "failed" && facts.interruption.canRetry
+    && !facts.reconciliationHold) {
     return { kind: "violation", reason: "retry_offered", stale: false };
   }
   return { kind: "violation", reason: "no_pending_path", stale: false };

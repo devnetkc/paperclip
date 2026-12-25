@@ -17,7 +17,7 @@ import {
   nativeRunFinalizations,
   type Db,
 } from "@paperclipai/db";
-import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
+import { EXECUTION_RECONCILIATION_CAUSES, readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { evaluateAgentInvokability } from "../agent-invokability.js";
@@ -382,6 +382,18 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
           await readRemoteWorkspaceWriterHold(database, { companyId, authority }), at.getTime())) writerRefusedIssueIds.add(row.issueId);
       }
     }
+    // A hold that blocks replay owns the task until a person settles what the
+    // attempt left behind. An ordinary active hold is different: the sweep's own
+    // wake can reach the fresh-continuation fallback and settle it.
+    const reconciliationHoldIds = new Set<string>();
+    if (ids.length) {
+      const heldRows = await database.select({ issueId: issueRecoveryActions.sourceIssueId })
+        .from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId),
+          inArray(issueRecoveryActions.sourceIssueId, ids),
+          inArray(issueRecoveryActions.cause, [...EXECUTION_RECONCILIATION_CAUSES]),
+          sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`));
+      for (const row of heldRows) if (row.issueId) reconciliationHoldIds.add(row.issueId);
+    }
     const agentsById = new Map<string, typeof agents.$inferSelect & { invokable: boolean }>();
     const companyAgents = agentRows.length ? await database.select({ id: agents.id, companyId: agents.companyId, name: agents.name,
       reportsTo: agents.reportsTo, status: agents.status }).from(agents).where(eq(agents.companyId, companyId)) : [];
@@ -520,6 +532,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         blockedBy: issue.status !== "blocked" ? null : attributeBlock(blockedEntry, issue.assigneeAgentId),
         savedWorkRecovery: savedWorkByIssue.get(issue.id) ?? null,
         workspaceWriterRefused: writerRefusedIssueIds.has(issue.id),
+        reconciliationHold: reconciliationHoldIds.has(issue.id),
       });
     }
     return result;
@@ -731,6 +744,12 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
           retryAt: new Date(at.getTime() + CONTINUATION_CAP_WINDOW_MS) };
       }
     }
+    // A replay-blocked hold is not this sweep's to repair. Claiming a
+    // continuation it will refuse records a `not_started` refusal against a
+    // state that never changes, which the unchanged-refusal backoff retries
+    // forever.
+    if (facts.reconciliationHold && (verdict.reason === "retry_offered" || verdict.reason === "no_pending_path"))
+      return { verdict, outcome: "left_to_hold_owner", retryAt: null };
     const key = stateKey(facts, verdict);
     const refusals = await refusalsInState(issue, key, at);
     if (refusals.count && refusals.lastAt !== null) {

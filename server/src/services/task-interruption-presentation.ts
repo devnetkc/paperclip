@@ -233,6 +233,9 @@ const retryWaitMessages: Record<string, string> = {
   previous_execution_unverified: "Retry can't continue because Paperclip can't confirm that the previous attempt stopped before it started work. Your message is saved.",
   // An edited saved message can never be replayed; only new input continues.
   retry_source_changed: "Retry cannot continue because its saved message changed. Send a new message to continue from saved work.",
+  // Recovery recorded work whose outcome it cannot verify, so it will not repeat.
+  reconciliation_hold: "Retry cannot repeat this attempt because Paperclip cannot verify what it already did. "
+    + "The recorded result is preserved. Assign an agent or confirm how to continue.",
 };
 
 /** The stable text for a Retry admission refusal, as the task view shows it. */
@@ -1123,6 +1126,28 @@ export async function taskInterruptionPresentations(
       )
     : Promise.resolve();
 
+  // The failed-run fallback offers Retry before any blocker is consulted, and a
+  // hold whose owner cannot be proved is not a restore-hold candidate, so the
+  // query above never sees it. Withdraw the offer where the blocker refuses; a
+  // hold it considers retryable keeps the offer. Runs after the restore-hold
+  // pass, which can re-project a presentation, so the two blocker queries never
+  // interleave on the shared connection.
+  const heldByBlocker = new Set<string>();
+  const holdPromise = restoreHoldsPromise.then(async () => {
+    const heldOffers = [...result].flatMap(([issueId, presentation]) =>
+      presentation?.canRetry && projectionInputs.get(issueId)?.hasUnreconciledExecutionHold ? [issueId] : []);
+    if (!heldOffers.length) return;
+    await observe(
+      "reconciliation_holds",
+      async () => {
+        const { listExecutionBlockersForIssues } = await import("./execution-blocker.js");
+        const blockers = await listExecutionBlockersForIssues(db, companyId, heldOffers);
+        for (const [issueId, blocker] of blockers) if (blocker && !blocker.canRetry) heldByBlocker.add(issueId);
+      },
+      { "paperclip.issue_list.issue_count": heldOffers.length },
+    );
+  });
+
   const redactionPromise = disclosures.length
     ? observe(
         "redaction",
@@ -1172,7 +1197,16 @@ export async function taskInterruptionPresentations(
       )
     : Promise.resolve(null);
 
-  const [, redactionOutcome] = await Promise.all([restoreHoldsPromise, redactionPromise]);
+  const [, , redactionOutcome] = await Promise.all([restoreHoldsPromise, holdPromise, redactionPromise]);
+
+  for (const issueId of heldByBlocker) {
+    const presentation = result.get(issueId);
+    if (!presentation) continue;
+    presentation.canRetry = false;
+    delete presentation.retryAction;
+    if (!presentation.retryWait)
+      presentation.retryWait = { reason: "reconciliation_hold", message: retryWaitMessages.reconciliation_hold! };
+  }
 
   applyRedactedFailureDisclosures(result, disclosures, redactionOutcome);
   await emitTaskInterruptionFailures({

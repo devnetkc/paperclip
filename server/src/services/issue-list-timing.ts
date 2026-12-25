@@ -27,6 +27,7 @@ export type IssueListInterruptionSubphase =
   | "wave2"
   | "fresh_continuation"
   | "restore_holds"
+  | "reconciliation_holds"
   | "redaction";
 
 export type IssueListHandoffSubphase =
