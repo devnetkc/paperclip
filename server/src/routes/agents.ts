@@ -12,7 +12,7 @@ import { readTaskPanelActivations } from "../services/plugin-task-panels.js";
 import { enqueueNativeRuntimeResponse } from "../services/native-runtime/native-runtime-response-delivery.js";
 import { latestFailedRunsByAgent } from "@paperclipai/shared";
 import { agentConfigurationSpec } from "@paperclipai/shared";
-import { agentConfigurationRevision, restoreAgentConfigurationRedactions } from "../lib/agent-configuration-revision.js";
+import { agentConfigurationRevision, restoreAgentConfigurationRedactions, restoreRedactedAdapterConfigValues } from "../lib/agent-configuration-revision.js";
 import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial, normalizeAgentPermissions } from "../lib/agent-permissions.js";
 import { prepareRuntimeSettingsPatch } from "../services/agent-runtime-settings.js";
 import { completeSetupTokenAiConnection } from "../services/setup-token-ai-connection.js";
@@ -6241,8 +6241,11 @@ function inlineAgentFileMimeType(filename: string): string | null {
       ) {
         await assertCanManageInstructionsPath(req, existing);
       }
-      let rawEffectiveAdapterConfig = requestedAdapterConfig
-        ? restoreRedactedAgentEnv(requestedAdapterConfig, existingAdapterConfig)
+      const guardedRequestedAdapterConfig = requestedAdapterConfig && !expectedConfigurationRevision
+        ? restoreRedactedAdapterConfigValues(requestedAdapterConfig, existingAdapterConfig) as Record<string, unknown>
+        : requestedAdapterConfig;
+      let rawEffectiveAdapterConfig = guardedRequestedAdapterConfig
+        ? restoreRedactedAgentEnv(guardedRequestedAdapterConfig, existingAdapterConfig)
         : changingAdapterOrHarness ? {} : existingAdapterConfig;
       if (requestedAdapterConfig && !changingAdapterOrHarness && !replaceAdapterConfig) {
         rawEffectiveAdapterConfig = { ...existingAdapterConfig, ...rawEffectiveAdapterConfig };

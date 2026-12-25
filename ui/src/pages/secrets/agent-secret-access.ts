@@ -78,6 +78,19 @@ export function buildSecretAgentUsage(agents: readonly Agent[]): SecretAgentUsag
   return usage;
 }
 
+async function updateAgentAdapterConfig(
+  agentId: string,
+  companyId: string,
+  configurationRevision: string,
+  adapterConfig: Record<string, unknown>,
+) {
+  return agentsApi.update(agentId, {
+    adapterConfig,
+    replaceAdapterConfig: true,
+    expectedConfigurationRevision: configurationRevision,
+  }, companyId);
+}
+
 /** Give one agent the secret as an environment variable, merged into its freshest config. */
 export async function grantAgentSecretAccess(input: {
   companyId: string;
@@ -85,17 +98,17 @@ export async function grantAgentSecretAccess(input: {
   envKey: string;
   reference: AgentAccessReference;
 }): Promise<Agent> {
-  const detail = await agentsApi.get(input.agentId, input.companyId);
-  const adapterConfig = { ...((detail.adapterConfig ?? {}) as Record<string, unknown>) };
+  const configuration = await agentsApi.getConfiguration(input.agentId, input.companyId);
+  const adapterConfig = { ...((configuration.adapterConfig ?? {}) as Record<string, unknown>) };
   const env = { ...((adapterConfig.env ?? {}) as Record<string, unknown>) };
   if (env[input.envKey] !== undefined) {
-    throw new Error(`${detail.name} already has an env var named ${input.envKey}.`);
+    throw new Error(`${configuration.name} already has an env var named ${input.envKey}.`);
   }
   env[input.envKey] =
     input.reference.kind === "company"
       ? { type: "secret_ref", secretId: input.reference.secret.id }
       : { type: "user_secret_ref", key: input.reference.definition.key };
-  return agentsApi.update(input.agentId, { adapterConfig: { ...adapterConfig, env }, replaceAdapterConfig: true }, input.companyId);
+  return updateAgentAdapterConfig(input.agentId, input.companyId, configuration.configurationRevision, { ...adapterConfig, env });
 }
 
 /** Remove every env var and API alias of one agent that points at the secret. */
@@ -103,14 +116,14 @@ export async function revokeAgentSecretAccess(input: {
   companyId: string;
   agentId: string;
   reference: AgentAccessReference;
-}): Promise<Agent> {
-  const detail = await agentsApi.get(input.agentId, input.companyId);
-  const adapterConfig = { ...((detail.adapterConfig ?? {}) as Record<string, unknown>) };
+}): Promise<{ id: string; name: string }> {
+  const configuration = await agentsApi.getConfiguration(input.agentId, input.companyId);
+  const adapterConfig = { ...((configuration.adapterConfig ?? {}) as Record<string, unknown>) };
   const env = { ...((adapterConfig.env ?? {}) as Record<string, unknown>) };
   const keys = envKeysReferencingSecret(env, input.reference);
   const aliases = apiAliasesReferencingSecret(adapterConfig, input.reference);
-  if (keys.length === 0 && aliases.length === 0) return detail;
+  if (keys.length === 0 && aliases.length === 0) return { id: configuration.id, name: configuration.name };
   for (const key of keys) delete env[key];
   for (const alias of aliases) delete adapterConfig[`${AGENT_ACCESS_CONFIG_PATH_PREFIX}${alias}`];
-  return agentsApi.update(input.agentId, { adapterConfig: { ...adapterConfig, env }, replaceAdapterConfig: true }, input.companyId);
+  return updateAgentAdapterConfig(input.agentId, input.companyId, configuration.configurationRevision, { ...adapterConfig, env });
 }

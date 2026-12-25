@@ -11,6 +11,26 @@ export function agentConfigurationRevision(agent: AgentConfigurationSource & { p
   })).digest("hex");
 }
 
+export function restoreRedactedAdapterConfigValues(requested: unknown, existing: unknown): unknown {
+  if (typeof requested === "string" && requested.includes(REDACTED_EVENT_VALUE)) {
+    if (existing === undefined) {
+      throw unprocessable("A redacted value has no saved counterpart. Reload the agent configuration and keep hidden values unchanged, or replace them with real values.");
+    }
+    return existing;
+  }
+  if (Array.isArray(requested)) {
+    return requested.map((value, index) => restoreRedactedAdapterConfigValues(value, Array.isArray(existing) ? existing[index] : undefined));
+  }
+  if (requested && typeof requested === "object") {
+    const previous = existing && typeof existing === "object" && !Array.isArray(existing) ? existing as Record<string, unknown> : undefined;
+    return Object.fromEntries(Object.entries(requested).map(([key, value]) => [key,
+      key === "env" ? value
+        : restoreRedactedAdapterConfigValues(value, previous && Object.hasOwn(previous, key) ? previous[key] : undefined),
+    ]));
+  }
+  return requested;
+}
+
 export function restoreAgentConfigurationRedactions(requested: unknown, saved: unknown, displayed: unknown): unknown {
   if (canonicalAgentConfiguration(requested) === canonicalAgentConfiguration(displayed)) return saved;
   if (typeof requested === "string" && requested.includes(REDACTED_EVENT_VALUE)) {
