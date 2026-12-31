@@ -1389,7 +1389,7 @@ async function startServerWithDatabaseTeardown(
   // Deploy overlap: once this server starts runs, an older server still serving
   // leaves new run starts to it (and starts them again if this server stops).
   // Only where servers overlap and hear each other's notifications.
-  const runStartHandover = deploymentListenUrl !== null && controllerInstanceLeaseWork && config.heartbeatSchedulerEnabled
+  const runStartHandover = controllerInstanceLeaseWork && config.heartbeatSchedulerEnabled
     ? createRunStartHandover({
       db: db as any,
       coordinator: deliveryWork,
